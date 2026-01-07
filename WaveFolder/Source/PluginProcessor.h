@@ -58,6 +58,14 @@ public:
 private:
     juce::AudioProcessorValueTreeState::ParameterLayout createParameters();
 
+    static constexpr double parameterSmoothingTime = 0.02;
+
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> input_gain_;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> threshold_;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> bias_;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> output_gain_;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> dry_wet_;
+
     juce::dsp::Oscillator<float> gain_lfo_;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> gain_lfo_volume_;
     juce::dsp::Oscillator<float> thr_lfo_;
