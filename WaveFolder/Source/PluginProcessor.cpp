@@ -8,6 +8,7 @@
 
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <cmath>
 
 const float gate_threshold = 0.005;
 
@@ -96,6 +97,26 @@ void WaveFolderAudioProcessor::changeProgramName (int index, const juce::String&
 //==============================================================================
 void WaveFolderAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
+    const auto smoothingTimeSeconds = parameterSmoothingTime;
+
+    input_gain_.reset (sampleRate, smoothingTimeSeconds);
+    threshold_.reset (sampleRate, smoothingTimeSeconds);
+    bias_.reset (sampleRate, smoothingTimeSeconds);
+    output_gain_.reset (sampleRate, smoothingTimeSeconds);
+    dry_wet_.reset (sampleRate, smoothingTimeSeconds);
+    gain_lfo_volume_.reset (sampleRate, smoothingTimeSeconds);
+    thr_lfo_volume_.reset (sampleRate, smoothingTimeSeconds);
+    bias_lfo_volume_.reset (sampleRate, smoothingTimeSeconds);
+
+    input_gain_.setCurrentAndTargetValue (apvts.getRawParameterValue ("GAIN")->load());
+    threshold_.setCurrentAndTargetValue (apvts.getRawParameterValue ("THRESHOLD")->load());
+    bias_.setCurrentAndTargetValue (apvts.getRawParameterValue ("BIAS")->load());
+    output_gain_.setCurrentAndTargetValue (apvts.getRawParameterValue ("VOLUME")->load());
+    dry_wet_.setCurrentAndTargetValue (apvts.getRawParameterValue ("DRY_WET_MIX")->load());
+    gain_lfo_volume_.setCurrentAndTargetValue (apvts.getRawParameterValue ("GAIN_LFO_DEPTH")->load());
+    thr_lfo_volume_.setCurrentAndTargetValue (apvts.getRawParameterValue ("THR_LFO_DEPTH")->load());
+    bias_lfo_volume_.setCurrentAndTargetValue (apvts.getRawParameterValue ("BIAS_LFO_DEPTH")->load());
+
     //prepare lfos
     juce::dsp::ProcessSpec lfo_spec = { sampleRate, samplesPerBlock, getMainBusNumOutputChannels() };
     gain_lfo_.prepare (lfo_spec);
@@ -146,66 +167,76 @@ void WaveFolderAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
     auto totalNumInputChannels = getTotalNumInputChannels();
     auto totalNumOutputChannels = getTotalNumOutputChannels();
 
-    // In case we have more outputs than inputs, this code clears any output
-    // channels that didn't contain input data, (because these aren't
-    // guaranteed to be empty - they may contain garbage).
-    // This is here to avoid people getting screaming feedback
-    // when they first compile a plugin, but obviously you don't need to keep
-    // this code if your algorithm always overwrites all the output channels.
     for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
     {
         buffer.clear (i, 0, buffer.getNumSamples());
     }
 
+    const auto* gainParam = apvts.getRawParameterValue ("GAIN");
+    const auto* biasParam = apvts.getRawParameterValue ("BIAS");
+    const auto* thresholdParam = apvts.getRawParameterValue ("THRESHOLD");
+    const auto* volumeParam = apvts.getRawParameterValue ("VOLUME");
+    const auto* gainLfoRate = apvts.getRawParameterValue ("GAIN_LFO_RATE");
+    const auto* gainLfoDepth = apvts.getRawParameterValue ("GAIN_LFO_DEPTH");
+    const auto* thresholdLfoRate = apvts.getRawParameterValue ("THR_LFO_RATE");
+    const auto* thresholdLfoDepth = apvts.getRawParameterValue ("THR_LFO_DEPTH");
+    const auto* biasLfoRate = apvts.getRawParameterValue ("BIAS_LFO_RATE");
+    const auto* biasLfoDepth = apvts.getRawParameterValue ("BIAS_LFO_DEPTH");
+    const auto* dryWetParam = apvts.getRawParameterValue ("DRY_WET_MIX");
+
+    input_gain_.setTargetValue (gainParam->load());
+    threshold_.setTargetValue (thresholdParam->load());
+    bias_.setTargetValue (biasParam->load());
+    output_gain_.setTargetValue (volumeParam->load());
+    dry_wet_.setTargetValue (dryWetParam->load());
+
+    gain_lfo_.setFrequency (gainLfoRate->load());
+    thr_lfo_.setFrequency (thresholdLfoRate->load());
+    bias_lfo_.setFrequency (biasLfoRate->load());
+    gain_lfo_volume_.setTargetValue (gainLfoDepth->load());
+    thr_lfo_volume_.setTargetValue (thresholdLfoDepth->load());
+    bias_lfo_volume_.setTargetValue (biasLfoDepth->load());
+
     // Handle the audio buffer for each channel
-    for (float sample = 0; sample < buffer.getNumSamples(); ++sample)
+    for (int sample = 0; sample < buffer.getNumSamples(); ++sample)
     {
+        const float gain_lfo_offset = gain_lfo_.processSample (0.0f) * gain_lfo_volume_.getNextValue();
+        const float thr_lfo_offset = thr_lfo_.processSample (0.0f) * thr_lfo_volume_.getNextValue();
+        const float bias_lfo_offset = bias_lfo_.processSample (0.0f) * bias_lfo_volume_.getNextValue();
+
+        const float threshold = threshold_.getNextValue() + thr_lfo_offset;
+        const float bias = bias_.getNextValue() + bias_lfo_offset;
+        const float input_gain = input_gain_.getNextValue() + gain_lfo_offset;
+        const float output_gain = output_gain_.getNextValue();
+        const float dry_wet_mix = dry_wet_.getNextValue();
+
         for (int channel = 0; channel < totalNumInputChannels; ++channel)
         {
-            float dry_sample = *buffer.getWritePointer (channel, sample);
-            // LFO settings
-            gain_lfo_.setFrequency (apvts.getRawParameterValue ("GAIN_LFO_RATE")->load());
-            gain_lfo_volume_.setTargetValue (apvts.getRawParameterValue ("GAIN_LFO_DEPTH")->load());
-            thr_lfo_.setFrequency (apvts.getRawParameterValue ("THR_LFO_RATE")->load());
-            thr_lfo_volume_.setTargetValue (apvts.getRawParameterValue ("THR_LFO_DEPTH")->load());
-            bias_lfo_.setFrequency (apvts.getRawParameterValue ("BIAS_LFO_RATE")->load());
-            bias_lfo_volume_.setTargetValue (apvts.getRawParameterValue ("BIAS_LFO_DEPTH")->load());
+            auto* channelData = buffer.getWritePointer (channel);
 
-            float gain_lfo_offset = gain_lfo_.processSample (0.0f) * gain_lfo_volume_.getNextValue();
-            float thr_lfo_offset = thr_lfo_.processSample (0.0f) * thr_lfo_volume_.getNextValue();
-            float bias_lfo_offset = bias_lfo_.processSample (0.0f) * bias_lfo_volume_.getNextValue();
+            const float dry_sample = channelData[sample];
+            const float biasedSample = dry_sample + bias;
 
-            // Update all parameters
-            float threshold = apvts.getRawParameterValue ("THRESHOLD")->load() + thr_lfo_offset;
-            float bias = apvts.getRawParameterValue ("BIAS")->load() + bias_lfo_offset;
-            float input_gain = apvts.getRawParameterValue ("GAIN")->load() + gain_lfo_offset;
-            float output_gain = apvts.getRawParameterValue ("VOLUME")->load();
-
-            // Do not add any effects if volume is to low to prevent lfos to leak.
-            if (*buffer.getWritePointer (channel, sample) + bias<gate_threshold&& * buffer.getWritePointer (channel, sample) + bias> - gate_threshold)
+            // Do not add any effects if volume is too low to prevent LFOs from leaking.
+            if (std::abs (biasedSample) < gate_threshold)
             {
                 continue;
             }
 
             // Process the signal using parameters
-            *buffer.getWritePointer (channel, sample) *= input_gain;
-            *buffer.getWritePointer (channel, sample) += bias;
+            float processed = (dry_sample * input_gain) + bias;
             // Positive side of waveform
-            if (*buffer.getWritePointer (channel, sample) > threshold)
+            if (processed > threshold)
             {
-                *buffer.getWritePointer (channel, sample) =
-                    2.0f * threshold - *buffer.getWritePointer (channel, sample);
+                processed = 2.0f * threshold - processed;
             }
             // Negative side of waveform
-            if (*buffer.getWritePointer (channel, sample) < 0 - threshold)
+            if (processed < 0 - threshold)
             {
-                *buffer.getWritePointer (channel, sample) =
-                    2.0f * (0.0f - threshold) - *buffer.getWritePointer (channel, sample);
+                processed = 2.0f * (0.0f - threshold) - processed;
             }
-            float dry_wet_mix = apvts.getRawParameterValue ("DRY_WET_MIX")->load();
             // Crossfade between wet signal and dry signal
-            *buffer.getWritePointer (channel, sample) = *buffer.getWritePointer (channel, sample) * dry_wet_mix + dry_sample * (1.0f - dry_wet_mix);
-            *buffer.getWritePointer (channel, sample) *= output_gain;
+            channelData[sample] = (processed * dry_wet_mix + dry_sample * (1.0f - dry_wet_mix)) * output_gain;
         }
     }
 }
