@@ -28,7 +28,7 @@ public:
     void resized() override;
 
 private:
-    float sliderToAplhaValue (juce::Slider& slider);
+    float sliderToAlphaValue (juce::Slider& slider);
     void SetupSections();
     void sliderValueChanged (juce::Slider* slider) override;
 
@@ -51,6 +51,9 @@ private:
     juce::Slider mix_slider_;
     SliderAttatchmentPtr mix_slider_attachment_;
 
+    juce::Slider output_gain_slider_;
+    SliderAttatchmentPtr output_gain_slider_attachment_;
+
     juce::Rectangle<int> top_section_;
     juce::Rectangle<int> picture_section_;
     juce::Rectangle<int> comp_section_;
@@ -58,10 +61,12 @@ private:
     juce::Rectangle<int> vibrato_section_;
     juce::Rectangle<int> vibrato_rate_section_;
     juce::Rectangle<int> mix_section_;
+    juce::Rectangle<int> output_section_;
     juce::Rectangle<int> comp_text_section_;
     juce::Rectangle<int> tone_text_section_;
     juce::Rectangle<int> vibrato_text_section_;
     juce::Rectangle<int> mix_text_section_;
+    juce::Rectangle<int> output_text_section_;
 
     GramophonyAudioProcessor& audioProcessor;
 
