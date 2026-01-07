@@ -8,8 +8,17 @@
 
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <array>
 
-constexpr float BP_FREQ = 2950.0f;
+namespace
+{
+constexpr float kBandPassOffsetHz = 10.0f;
+constexpr float kBandPassQLeft = 2.7f;
+constexpr float kBandPassQRight = 2.73f;
+constexpr float kMinimumBandPassHz = 20.0f;
+constexpr double kParameterSmoothingSeconds = 0.02;
+constexpr double kOutputSmoothingSeconds = 0.02;
+} // namespace
 
 //==============================================================================
 GramophonyAudioProcessor::GramophonyAudioProcessor()
@@ -98,19 +107,18 @@ void GramophonyAudioProcessor::prepareToPlay (double sampleRate, int samplesPerB
 {
     // Use this method as the place to do any pre-playback
     // initialisation that you need..
-    juce::dsp::ProcessSpec spec = { sampleRate, static_cast<juce::uint32>(samplesPerBlock), 
-                                    static_cast<juce::uint32>(getMainBusNumOutputChannels()) };
+    juce::dsp::ProcessSpec spec = { sampleRate,
+                                    static_cast<juce::uint32> (samplesPerBlock),
+                                    static_cast<juce::uint32> (getMainBusNumOutputChannels()) };
 
     chorus_.prepare (spec);
 
     mix_.prepare (spec);
 
-    float frequency = apvts.getRawParameterValue ("TONE")->load();
     filter_ch1_.prepare (spec);
-    filter_ch1_.coefficients = juce::dsp::IIR::Coefficients<float>::makeBandPass (sampleRate, frequency, 6.0f);
-
     filter_ch2_.prepare (spec);
-    filter_ch2_.coefficients = juce::dsp::IIR::Coefficients<float>::makeBandPass (sampleRate, frequency, 6.0f);
+    resetSmoothers (sampleRate);
+    updateFilters (toneCentreHz_.getCurrentValue());
 }
 
 void GramophonyAudioProcessor::releaseResources()
@@ -146,66 +154,112 @@ bool GramophonyAudioProcessor::isBusesLayoutSupported (const BusesLayout& layout
 void GramophonyAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& /*midiMessages*/)
 {
     juce::ScopedNoDenormals noDenormals;
-    auto totalNumInputChannels = getTotalNumInputChannels();
-    auto totalNumOutputChannels = getTotalNumOutputChannels();
+    const auto totalNumInputChannels = getTotalNumInputChannels();
+    const auto totalNumOutputChannels = getTotalNumOutputChannels();
+    const auto numSamples = buffer.getNumSamples();
 
-    // In case we have more outputs than inputs, this code clears any output
-    // channels that didn't contain input data, (because these aren't
-    // guaranteed to be empty - they may contain garbage).
-    // This is here to avoid people getting screaming feedback
-    // when they first compile a plugin, but obviously you don't need to keep
-    // this code if your algorithm always overwrites all the output channels.
-    for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
+    for (auto channel = totalNumInputChannels; channel < totalNumOutputChannels; ++channel)
     {
-        buffer.clear (i, 0, buffer.getNumSamples());
+        buffer.clear (channel, 0, numSamples);
     }
+
+    if (numSamples == 0)
+        return;
 
     mix_.pushDrySamples (buffer);
 
-    for (int sample = 0; sample < buffer.getNumSamples(); ++sample)
+    const auto* thresholdParam = apvts.getRawParameterValue (Parameters::compress);
+    const auto* toneParam = apvts.getRawParameterValue (Parameters::tone);
+    const auto* vibratoParam = apvts.getRawParameterValue (Parameters::vibrato);
+    const auto* vibratoRateParam = apvts.getRawParameterValue (Parameters::vibratoRate);
+    const auto* mixParam = apvts.getRawParameterValue (Parameters::mix);
+    const auto* outputGainParam = apvts.getRawParameterValue (Parameters::outputGain);
+
+    jassert (thresholdParam != nullptr && toneParam != nullptr && vibratoParam != nullptr && vibratoRateParam != nullptr
+             && mixParam != nullptr && outputGainParam != nullptr);
+
+    compressorThreshold_.setTargetValue (thresholdParam->load());
+    toneCentreHz_.setTargetValue (toneParam->load());
+    vibratoDepth_.setTargetValue (vibratoParam->load());
+    vibratoRate_.setTargetValue (vibratoRateParam->load());
+    mixControl_.setTargetValue (mixParam->load());
+    outputGainLinear_.setTargetValue (juce::Decibels::decibelsToGain (outputGainParam->load()));
+
+    const auto toneForBlock = toneCentreHz_.getNextValue();
+    if (! juce::approximatelyEqual (toneForBlock, lastToneHz_))
     {
+        updateFilters (toneForBlock);
+        lastToneHz_ = toneForBlock;
+    }
+
+    toneCentreHz_.skip (numSamples - 1);
+
+    const auto vibratoDepth = vibratoDepth_.getNextValue();
+    vibratoDepth_.skip (numSamples - 1);
+    const auto vibratoRate = vibratoRate_.getNextValue();
+    vibratoRate_.skip (numSamples - 1);
+    const auto mixValue = mixControl_.getNextValue();
+    mixControl_.skip (numSamples - 1);
+
+    std::array<float*, 2> channelData { nullptr, nullptr };
+    for (int channel = 0; channel < totalNumInputChannels; ++channel)
+    {
+        channelData[static_cast<size_t> (channel)] = buffer.getWritePointer (channel);
+    }
+
+    for (int sample = 0; sample < numSamples; ++sample)
+    {
+        const auto threshold = compressorThreshold_.getNextValue();
+        const auto makeupGain = 5.0f - (11.0f * threshold * threshold);
+
         for (int channel = 0; channel < totalNumInputChannels; ++channel)
         {
-            // TODO: make this value tweakable.
-            float treshold = apvts.getRawParameterValue ("COMPRESS")->load();
-            float frequency = apvts.getRawParameterValue ("TONE")->load();
+            auto* channelPointer = channelData[static_cast<size_t> (channel)];
+            jassert (channelPointer != nullptr);
+            auto processedSample = channelPointer[sample];
 
-            if (*buffer.getReadPointer (channel, sample) >= treshold)
+            if (processedSample >= threshold)
             {
-                *buffer.getWritePointer (channel, sample) = (*buffer.getReadPointer (channel, sample) / 4) + (3 * treshold / 4);
+                processedSample = (processedSample / 4.0f) + (3.0f * threshold / 4.0f);
             }
-            else if (*buffer.getReadPointer (channel, sample) <= -treshold)
+            else if (processedSample <= -threshold)
             {
-                *buffer.getWritePointer (channel, sample) = (*buffer.getReadPointer (channel, sample) / 4) - (3 * treshold / 4);
+                processedSample = (processedSample / 4.0f) - (3.0f * threshold / 4.0f);
             }
-            // Partly calculated partly by ear set makeup gain.
-            *buffer.getWritePointer (channel, sample) *= 5.0f - (11.0f * treshold * treshold);
+
+            processedSample *= makeupGain;
 
             if (channel == 0)
             {
-                filter_ch1_.coefficients = juce::dsp::IIR::Coefficients<float>::makeBandPass (getSampleRate(), frequency + 10.0f, 2.7f);
-                *buffer.getWritePointer (channel, sample) = filter_ch1_.processSample (*buffer.getReadPointer (channel, sample));
+                processedSample = filter_ch1_.processSample (processedSample);
             }
             else if (channel == 1)
             {
-                filter_ch2_.coefficients = juce::dsp::IIR::Coefficients<float>::makeBandPass (getSampleRate(), frequency - 10.0f, 2.73f);
-                *buffer.getWritePointer (channel, sample) = filter_ch2_.processSample (*buffer.getReadPointer (channel, sample));
+                processedSample = filter_ch2_.processSample (processedSample);
             }
+
+            channelPointer[sample] = processedSample;
         }
     }
+
     auto block = juce::dsp::AudioBlock<float> (buffer);
     auto contextToUse = juce::dsp::ProcessContextReplacing<float> (block);
 
-    chorus_.setRate (apvts.getRawParameterValue ("VIBRATO_RATE")->load());
-    chorus_.setDepth (apvts.getRawParameterValue ("VIBRATO")->load());
+    chorus_.setRate (vibratoRate);
+    chorus_.setDepth (vibratoDepth);
     chorus_.setCentreDelay (1.0f);
     chorus_.setFeedback (0.0f);
     chorus_.setMix (1.0f);
 
     chorus_.process (contextToUse);
 
-    mix_.setWetMixProportion (1.0f - apvts.getRawParameterValue ("MIX")->load());
+    mix_.setWetMixProportion (1.0f - mixValue);
     mix_.mixWetSamples (block);
+
+    const auto startGain = outputGainLinear_.getCurrentValue();
+    outputGainLinear_.skip (numSamples);
+    const auto endGain = outputGainLinear_.getCurrentValue();
+    buffer.applyGainRamp (0, numSamples, startGain, endGain);
 }
 
 //==============================================================================
@@ -241,15 +295,65 @@ void GramophonyAudioProcessor::setStateInformation (const void* data, int sizeIn
             apvts.replaceState (juce::ValueTree::fromXml (*xmlState));
 }
 
+void GramophonyAudioProcessor::resetSmoothers (double sampleRate)
+{
+    compressorThreshold_.reset (sampleRate, kParameterSmoothingSeconds);
+    toneCentreHz_.reset (sampleRate, kParameterSmoothingSeconds);
+    vibratoDepth_.reset (sampleRate, kParameterSmoothingSeconds);
+    vibratoRate_.reset (sampleRate, kParameterSmoothingSeconds);
+    mixControl_.reset (sampleRate, kParameterSmoothingSeconds);
+    outputGainLinear_.reset (sampleRate, kOutputSmoothingSeconds);
+
+    const auto* thresholdParam = apvts.getRawParameterValue (Parameters::compress);
+    const auto* toneParam = apvts.getRawParameterValue (Parameters::tone);
+    const auto* vibratoParam = apvts.getRawParameterValue (Parameters::vibrato);
+    const auto* vibratoRateParam = apvts.getRawParameterValue (Parameters::vibratoRate);
+    const auto* mixParam = apvts.getRawParameterValue (Parameters::mix);
+    const auto* outputGainParam = apvts.getRawParameterValue (Parameters::outputGain);
+
+    jassert (thresholdParam != nullptr && toneParam != nullptr && vibratoParam != nullptr && vibratoRateParam != nullptr
+             && mixParam != nullptr && outputGainParam != nullptr);
+
+    compressorThreshold_.setCurrentAndTargetValue (thresholdParam->load());
+    toneCentreHz_.setCurrentAndTargetValue (toneParam->load());
+    vibratoDepth_.setCurrentAndTargetValue (vibratoParam->load());
+    vibratoRate_.setCurrentAndTargetValue (vibratoRateParam->load());
+    mixControl_.setCurrentAndTargetValue (mixParam->load());
+    outputGainLinear_.setCurrentAndTargetValue (juce::Decibels::decibelsToGain (outputGainParam->load()));
+
+    lastToneHz_ = toneCentreHz_.getCurrentValue();
+}
+
+void GramophonyAudioProcessor::updateFilters (float centreFrequency)
+{
+    const auto sampleRate = juce::jmax (getSampleRate(), 1.0);
+    const auto leftFrequency = juce::jmax (kMinimumBandPassHz, centreFrequency + kBandPassOffsetHz);
+    const auto rightFrequency = juce::jmax (kMinimumBandPassHz, centreFrequency - kBandPassOffsetHz);
+
+    auto leftCoefficients = juce::dsp::IIR::Coefficients<float>::makeBandPass (sampleRate, leftFrequency, kBandPassQLeft);
+    auto rightCoefficients = juce::dsp::IIR::Coefficients<float>::makeBandPass (sampleRate, rightFrequency, kBandPassQRight);
+
+    if (filter_ch1_.state == nullptr)
+        filter_ch1_.state = leftCoefficients;
+    else
+        *filter_ch1_.state = *leftCoefficients;
+
+    if (filter_ch2_.state == nullptr)
+        filter_ch2_.state = rightCoefficients;
+    else
+        *filter_ch2_.state = *rightCoefficients;
+}
+
 juce::AudioProcessorValueTreeState::ParameterLayout GramophonyAudioProcessor::createParameters()
 {
     std::vector<std::unique_ptr<juce::RangedAudioParameter>> parameters;
 
-    parameters.push_back (std::make_unique<juce::AudioParameterFloat> ("COMPRESS", "Compress", 0.04f, 0.45f, 0.1f));
-    parameters.push_back (std::make_unique<juce::AudioParameterFloat> ("VIBRATO", "Vibrato", 0.0f, 0.33f, 0.01f));
-    parameters.push_back (std::make_unique<juce::AudioParameterFloat> ("VIBRATO_RATE", "Rate", 0.5f, 4.0f, 2.0f));
-    parameters.push_back (std::make_unique<juce::AudioParameterFloat> ("TONE", "Tone", 320.1f, 4700.0f, 2000.0f));
-    parameters.push_back (std::make_unique<juce::AudioParameterFloat> ("MIX", "Mix", 0.0f, 0.5f, 0.0f));
+    parameters.push_back (std::make_unique<juce::AudioParameterFloat> (Parameters::compress, "Compress", 0.04f, 0.45f, 0.1f));
+    parameters.push_back (std::make_unique<juce::AudioParameterFloat> (Parameters::vibrato, "Vibrato", 0.0f, 0.33f, 0.01f));
+    parameters.push_back (std::make_unique<juce::AudioParameterFloat> (Parameters::vibratoRate, "Rate", 0.5f, 4.0f, 2.0f));
+    parameters.push_back (std::make_unique<juce::AudioParameterFloat> (Parameters::tone, "Tone", 320.1f, 4700.0f, 2000.0f));
+    parameters.push_back (std::make_unique<juce::AudioParameterFloat> (Parameters::mix, "Mix", 0.0f, 0.5f, 0.0f));
+    parameters.push_back (std::make_unique<juce::AudioParameterFloat> (Parameters::outputGain, "Output Gain", -12.0f, 12.0f, 0.0f));
     return { parameters.begin(), parameters.end() };
 }
 

@@ -22,35 +22,42 @@ GramophonyAudioProcessorEditor::GramophonyAudioProcessorEditor (GramophonyAudioP
     compress_slider_.addListener (this);
     addAndMakeVisible (compress_slider_);
 
-    compress_slider_attachment_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, "COMPRESS", compress_slider_);
+    compress_slider_attachment_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, Parameters::compress, compress_slider_);
 
     tone_slider_.setSliderStyle (juce::Slider::SliderStyle::RotaryHorizontalVerticalDrag);
     tone_slider_.setTextBoxStyle (juce::Slider::NoTextBox, true, TEXT_BOX_SIZE, TEXT_BOX_SIZE);
     tone_slider_.addListener (this);
     addAndMakeVisible (tone_slider_);
 
-    tone_slider_attachment_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, "TONE", tone_slider_);
+    tone_slider_attachment_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, Parameters::tone, tone_slider_);
 
     vibrato_slider_.setSliderStyle (juce::Slider::SliderStyle::RotaryHorizontalVerticalDrag);
     vibrato_slider_.setTextBoxStyle (juce::Slider::NoTextBox, true, TEXT_BOX_SIZE, TEXT_BOX_SIZE);
     vibrato_slider_.addListener (this);
     addAndMakeVisible (vibrato_slider_);
 
-    vibrato_slider_attachment_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, "VIBRATO", vibrato_slider_);
+    vibrato_slider_attachment_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, Parameters::vibrato, vibrato_slider_);
 
     vibrato_rate_slider_.setSliderStyle (juce::Slider::SliderStyle::RotaryHorizontalVerticalDrag);
     vibrato_rate_slider_.setTextBoxStyle (juce::Slider::NoTextBox, true, TEXT_BOX_SIZE, TEXT_BOX_SIZE);
     vibrato_rate_slider_.addListener (this);
     addAndMakeVisible (vibrato_rate_slider_);
 
-    vibrato_rate_slider_attachment_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, "VIBRATO_RATE", vibrato_rate_slider_);
+    vibrato_rate_slider_attachment_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, Parameters::vibratoRate, vibrato_rate_slider_);
 
     mix_slider_.setSliderStyle (juce::Slider::SliderStyle::RotaryHorizontalVerticalDrag);
     mix_slider_.setTextBoxStyle (juce::Slider::NoTextBox, true, TEXT_BOX_SIZE, TEXT_BOX_SIZE);
     mix_slider_.addListener (this);
     addAndMakeVisible (mix_slider_);
 
-    mix_slider_attachment_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, "MIX", mix_slider_);
+    mix_slider_attachment_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, Parameters::mix, mix_slider_);
+
+    output_gain_slider_.setSliderStyle (juce::Slider::SliderStyle::RotaryHorizontalVerticalDrag);
+    output_gain_slider_.setTextBoxStyle (juce::Slider::NoTextBox, true, TEXT_BOX_SIZE, TEXT_BOX_SIZE);
+    output_gain_slider_.addListener (this);
+    addAndMakeVisible (output_gain_slider_);
+
+    output_gain_slider_attachment_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (audioProcessor.apvts, Parameters::outputGain, output_gain_slider_);
 
     info_button_.addToEditor (this);
     setSize (500, 300);
@@ -102,19 +109,19 @@ void GramophonyAudioProcessorEditor::paint (juce::Graphics& g)
     g.setColour (juce::Colours::beige);
     g.fillPath (funnel);
 
-    g.setColour (juce::Colours::orange.withAlpha (0.2f + sliderToAplhaValue (tone_slider_) / 2.0f));
+    g.setColour (juce::Colours::orange.withAlpha (0.2f + sliderToAlphaValue (tone_slider_) / 2.0f));
     g.fillPath (funnel);
 
-    g.setColour (juce::Colours::yellow.withAlpha (sliderToAplhaValue (compress_slider_) / 2.0f));
+    g.setColour (juce::Colours::yellow.withAlpha (sliderToAlphaValue (compress_slider_) / 2.0f));
     g.fillPath (funnel);
 
-    g.setColour (juce::Colours::blueviolet.withAlpha (sliderToAplhaValue (vibrato_slider_) / 4.0f));
+    g.setColour (juce::Colours::blueviolet.withAlpha (sliderToAlphaValue (vibrato_slider_) / 4.0f));
     g.fillPath (funnel);
 
-    g.setColour (juce::Colours::rebeccapurple.withAlpha (sliderToAplhaValue (vibrato_rate_slider_) / 3.0f));
+    g.setColour (juce::Colours::rebeccapurple.withAlpha (sliderToAlphaValue (vibrato_rate_slider_) / 3.0f));
     g.fillPath (funnel);
 
-    g.setColour (juce::Colours::orangered.withAlpha (sliderToAplhaValue (mix_slider_) / 3.0f));
+    g.setColour (juce::Colours::orangered.withAlpha (sliderToAlphaValue (mix_slider_) / 3.0f));
     g.fillPath (funnel);
 
     // Draw contours
@@ -136,9 +143,10 @@ void GramophonyAudioProcessorEditor::paint (juce::Graphics& g)
     g.drawFittedText ("TONE", tone_text_section_, juce::Justification::left, 1);
     g.drawFittedText ("VIBE", vibrato_text_section_, juce::Justification::left, 1);
     g.drawFittedText ("DRY", mix_text_section_, juce::Justification::left, 1);
+    g.drawFittedText ("GAIN", output_text_section_, juce::Justification::left, 1);
 }
 
-float GramophonyAudioProcessorEditor::sliderToAplhaValue (juce::Slider& slider)
+float GramophonyAudioProcessorEditor::sliderToAlphaValue (juce::Slider& slider)
 {
     double range = (slider.getMaximum() - slider.getMinimum());
     return static_cast<float>((slider.getValue() - slider.getMinimum()) / range);
@@ -166,6 +174,7 @@ void GramophonyAudioProcessorEditor::resized()
     vibrato_slider_.setBounds (vibrato_section_);
     vibrato_rate_slider_.setBounds (vibrato_rate_section_);
     mix_slider_.setBounds (mix_section_);
+    output_gain_slider_.setBounds (output_section_);
 }
 
 void GramophonyAudioProcessorEditor::SetupSections()
@@ -175,7 +184,7 @@ void GramophonyAudioProcessorEditor::SetupSections()
     picture_section_ = r.removeFromLeft (310);
 
     juce::Rectangle<int> interface_section = r;
-    int section_height = interface_section.getHeight() / 4;
+    int section_height = interface_section.getHeight() / 5;
     constexpr int text_section_width = 40;
 
     comp_section_ = interface_section.removeFromTop (section_height);
@@ -188,8 +197,11 @@ void GramophonyAudioProcessorEditor::SetupSections()
     vibrato_text_section_ = vibrato_section_.removeFromLeft (text_section_width);
     vibrato_rate_section_ = vibrato_section_.removeFromRight (vibrato_section_.getWidth() / 2);
 
-    mix_section_ = interface_section;
+    mix_section_ = interface_section.removeFromTop (section_height);
     mix_text_section_ = mix_section_.removeFromLeft (text_section_width);
+
+    output_section_ = interface_section;
+    output_text_section_ = output_section_.removeFromLeft (text_section_width);
 }
 
 void GramophonyAudioProcessorEditor::sliderValueChanged (juce::Slider* /*slider*/)
